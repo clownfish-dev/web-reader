@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, AsyncIterator
 
 from mcp import ClientSession
@@ -48,8 +49,12 @@ def ensure_service(wait_s: int = 90) -> None:
     if mine:
         PORT_FILE.unlink(missing_ok=True)
         flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        # pythonw, whoever started the shim: a venv python.exe is a launcher that opens a visible console
+        # (Windows Terminal) for its child despite CREATE_NO_WINDOW (2026-12-08: selftest run with python.exe).
+        exe = Path(sys.executable).with_name("pythonw.exe")
+        exe = str(exe) if exe.is_file() else sys.executable
         with open(LOG, "ab") as log:
-            subprocess.Popen([sys.executable, "-I", "-m", "scrapling.webreader.service"], cwd=str(ROOT), stdout=log, stderr=log,
+            subprocess.Popen([exe, "-I", "-m", "scrapling.webreader.service"], cwd=str(ROOT), stdout=log, stderr=log,
                              stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
     t0 = time.monotonic()
     try:

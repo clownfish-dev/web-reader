@@ -21,7 +21,7 @@
 - 같은 프로필·같은 지문이라 사이트에는 늘 같은 방문자로 보여요. HTTP 읽기도 이 브라우저의 쿠키와 UA를 그대로 써요.
 - 구글·금융 로그인은 기기에 묶여 있어 PC마다 `login`으로 한 번 해요.
 - `WEB_READER_SHARED_WINDOW=0`: 창을 화면 밖에 두고 `login`·`wait_for_human` 때만 꺼내요.
-- `WEB_READER_HEADLESS=1`: 창 없는 모드(Windows session 0 같은 곳). 이때는 `login`·`wait_for_human`·`show_browser`를 못 써요.
+- `WEB_READER_HEADLESS=1`: 창 없는 모드(Windows session 0 같은 곳). `login`·`wait_for_human`은 1회용 링크(`view_url`, 이 PC의 Tailscale 주소:47690)를 돌려줘요. 폰이나 다른 PC에서 열어 로그인하고 완료를 누르면 같은 프로필에 남아요. 저장된 로그인이 살아 있으면 `login` 없이 그대로 써요. `show_browser`는 못 써요. 주소·포트는 `WEB_READER_REMOTE_HOST`·`WEB_READER_REMOTE_PORT`로 바꿔요(Tailscale이 없으면 127.0.0.1, 다른 PC에서는 `ssh -L 47690:127.0.0.1:47690`). 방화벽에서 TCP 47690을 Tailscale 대역(100.64.0.0/10)에만 열어 둬야 해요.
 
 ## 속도 동작
 - HTTP는 연결을 다시 쓰고, 사이트당 10개로 시작해 막히면 2개로 줄여요. 브라우저 탭은 사이트당 5개, 전체 동시 20개.

@@ -44,6 +44,10 @@ from scrapling.core.ai.server import (
 from scrapling.core.ai._browser_actions import BrowserAction, _run_actions, _validate_actions
 from scrapling.webreader.browser import HEADLESS, ROOT, SHARED, SHARED_WINDOW, TabSession
 from scrapling.webreader import extras, sites, tooltext, travel
+try:
+    from scrapling.webreader.remote import REMOTE
+except ImportError:  # a copy updated without remote.py (an updater that copies a file list): only no-screen login is missing
+    REMOTE = None
 from scrapling.webreader.read import READER, _load_http_blocked, _probe_problem, host_of, js
 
 DATA = ROOT / "data"
@@ -86,9 +90,19 @@ class WebReaderServer(ScraplingMCPServer):
         if not getattr(self, "_idle_task", None):
             self._idle_task = asyncio.get_running_loop().create_task(self.idle_watch())
 
+    async def _expire_views(self) -> None:
+        """A login view left unfinished (user never pressed 완료, Claude never waited) closes its tab after 30 min."""
+        for v in (await REMOTE.expire() if REMOTE else []):
+            if v.login_url:
+                try:
+                    await self.close_session(v.session_id)
+                except Exception:
+                    pass
+
     async def idle_watch(self) -> None:
         while True:
             await asyncio.sleep(300)
+            await self._expire_views()
             if SHARED_WINDOW:
                 continue  # user's window: never closed by Claude
             if SHARED.alive and time.monotonic() - self._last_call > IDLE_CLOSE_S and not self._sessions:
@@ -256,6 +270,9 @@ class WebReaderServer(ScraplingMCPServer):
         """Close a session and free its resources. Its action-log screenshots are deleted unless keep_record was set
         (then moved to data/action-log-kept)."""
         result = await ScraplingMCPServer.close_session(self, session_id)
+        view = REMOTE.for_session(session_id) if REMOTE else None
+        if view:
+            await REMOTE.close(view)
         folder = DATA / "action-log" / session_id
         if folder.exists():
             if session_id in self._keep_logs:
@@ -367,17 +384,69 @@ class WebReaderServer(ScraplingMCPServer):
         until_text: Annotated[Optional[str], Field(description="Also wait for this text (e.g. a logged-in marker).")] = None,
         timeout_s: Annotated[int, Field(ge=10, le=900, description="Seconds to wait (default 300); on timeout call again.")] = 300,
     ) -> CallToolResult:
-        """After needs_human (tell user which site first): shows the browser window on user's screen with that
-        tab; returns when the check is gone (or until_text appears, or user closes the tab), then hides the
-        window again. The session stays open: read it with browser_extract or call read again."""
+        """After needs_human: shows the tab to user (a window, or on a PC with no screen a view_url link to give user) and waits.
+        Tell user which site first. With a screen it shows the browser window with that tab; returns when the check is gone (or until_text appears, or user closes the tab), then hides the
+        window again. The session stays open: read it with browser_extract or call read again.
+        On a PC with no screen the first call returns view_url (give it to user: same as login), the next waits."""
         self._touch()
         entry = self._get_session(session_id, ["stealthy"])
         page = entry.session.current_page()
         if page is None:
             raise ValueError("이 세션에 열린 탭이 없어요.")
         if HEADLESS:
-            raise ValueError("이 PC는 화면 없는 모드(WEB_READER_HEADLESS=1)라 창을 띄울 수 없어요. 화면 있는 PC에서 다시 해 주세요.")
+            return untrusted(await self._remote_wait(session_id, page, until_text, timeout_s, need_clear=True))
         return untrusted(await self._wait_page(page, until_text, timeout_s, need_clear=True))
+
+    async def _remote_wait(self, session_id: str, page: Any, until_text: Optional[str], timeout_s: int, need_clear: bool) -> Dict[str, Any]:
+        """No screen (WEB_READER_HEADLESS=1): the first call opens a remote view of the tab and returns its link at once
+        (give it to user); the next call waits until user presses 완료 in it, the tab closes, until_text
+        appears or the check is gone. A login view then records the login and closes its session."""
+        await self._expire_views()
+        view = REMOTE.for_session(session_id)
+        if view is None:
+            opened = await REMOTE.open(page, session_id)
+            return {"state": "remote_view", "view_url": opened["view_url"], "session_id": session_id,
+                    "next": "Give user view_url (opens on their phone or another PC over Tailscale), then call wait_for_human(session_id)."}
+        t0 = time.monotonic()
+        state = "timeout"
+        while time.monotonic() - t0 < timeout_s:
+            if view.done.is_set():
+                state = "done"
+                break
+            cur = view.page
+            if cur is None:
+                state = "tab_closed"
+                break
+            try:
+                if until_text and until_text in (await cur.evaluate("() => document.body ? document.body.innerText : ''")):
+                    state = "text_found"
+                    break
+                if need_clear and not until_text and view.login_url is None:
+                    p = await js(cur, "probe")
+                    if not _probe_problem(p, cur.url, 200):
+                        state = "cleared"
+                        break
+            except Exception:
+                pass  # navigating
+            try:
+                await asyncio.wait_for(view.done.wait(), 1)
+            except asyncio.TimeoutError:
+                pass
+        out: Dict[str, Any] = {"state": state, "waited_s": int(time.monotonic() - t0)}
+        if state == "timeout":
+            out["next"] = "user has not finished; the link still works: call wait_for_human again."
+            return out
+        await REMOTE.close(view)
+        if not page.is_closed():
+            out.update(url=page.url, title=await page.title())
+        if view.login_url:
+            owner = await SHARED.get()
+            out["cookies_for_site"] = len(await owner.context.cookies([view.login_url]))
+            if state in ("done", "tab_closed", "text_found"):
+                sites.mark_login(view.login_url)
+            await self.close_session(session_id)
+            out["session_closed"] = True
+        return out
 
     async def login(
         self,
@@ -385,12 +454,28 @@ class WebReaderServer(ScraplingMCPServer):
         until_text: Annotated[Optional[str], Field(description="Finish when this text appears (e.g. 로그아웃); otherwise when user closes the tab.")] = None,
         timeout_s: Annotated[int, Field(ge=30, le=900)] = 600,
     ) -> CallToolResult:
-        """Log in to a site once for every session: opens it in the shared browser's window on user's screen.
-        user logs in and closes that tab (or until_text appears). The login is kept in the profile and used
-        by read, browser sessions and HTTP reads. Tell user the site and to close the tab when done."""
+        """Only if the saved login is gone (reads already use it): log in once; a window, or on a PC with no screen a view_url link for user.
+        With a screen it opens the site in the shared browser's window; user logs in and closes that tab (or until_text appears). The login is kept in the profile and used
+        by read, browser sessions and HTTP reads. Tell user the site and to close the tab when done.
+        On a PC with no screen it returns view_url at once: a one-time link (Tailscale) where user sees the tab
+        from a phone or another PC, logs in and presses 완료; then call wait_for_human(session_id)."""
         self._touch()
         if HEADLESS:
-            raise ValueError("이 PC는 화면 없는 모드(WEB_READER_HEADLESS=1)라 로그인 창을 띄울 수 없어요.")
+            # No screen: the tab stays open as a session and user logs in through a remote view of it (remote.py),
+            # in the same profile as everything else.
+            session = TabSession()
+            await session.start()
+            try:
+                await session.fetch(url)
+                sid = self._new_session_id(None)
+                self._register_session(sid, session, "stealthy")
+                opened = await REMOTE.open(session.current_page(), sid, login_url=url)
+            except Exception:
+                await session.close()
+                raise
+            return untrusted({"state": "remote_view", "view_url": opened["view_url"], "session_id": sid,
+                              "next": "No screen on this PC: give user view_url (phone or another PC, over Tailscale) and say to log in "
+                                      "and press 완료 there; then call wait_for_human(session_id, until_text) — it records the login and closes the session."})
         session = TabSession()
         await session.start()
         try:
