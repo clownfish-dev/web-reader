@@ -11,6 +11,9 @@ the same profile every read and session uses: nothing is copied, the browser is 
 - What user sees is screenshots of the tab (CDP, nothing the page can notice); taps and keys go in
   as normal browser input events, the same way every browser_actions click does.
 WEB_READER_REMOTE_HOST / WEB_READER_REMOTE_PORT override the address and port (default: the Tailscale IPv4, 47690).
+WEB_READER_REMOTE_BIND=127.0.0.1 (or data/remote.json {"bind": "127.0.0.1"}): listen on this PC only and let Tailscale
+pass the port in (`tailscale serve --bg --tcp 47690 tcp://127.0.0.1:47690`). For a PC whose security software
+drops inbound connections to python (e.g. a bank security add-on); the link is the same.
 """
 
 import asyncio
@@ -50,6 +53,17 @@ def tailscale_ip() -> Optional[str]:
         if ipaddress.ip_address(ip) in TAILNET:
             return ip
     return "127.0.0.1"  # no Tailscale: this PC only (or ssh -L 47690:127.0.0.1:47690 from another one)
+
+
+def _bind() -> Optional[str]:
+    if os.environ.get("WEB_READER_REMOTE_BIND"):
+        return os.environ["WEB_READER_REMOTE_BIND"]
+    from scrapling.webreader.paths import ROOT
+
+    try:
+        return json.loads((ROOT / "data" / "remote.json").read_text(encoding="utf-8")).get("bind")
+    except (OSError, ValueError):
+        return None
 
 
 def _allowed_client(host: Optional[str]) -> bool:
@@ -171,7 +185,7 @@ class RemoteViews:
             raise ValueError("이 PC에서 Tailscale 주소(100.x)를 못 찾았어요. Tailscale이 켜져 있는지 봐 주세요.")
         app = Starlette(routes=[Route("/v/{token}", self._page), Route("/v/{token}/frame", self._frame),
                                 Route("/v/{token}/input", self._input, methods=["POST"])])
-        config = uvicorn.Config(app, host=self.host, port=PORT, log_level="warning", lifespan="off", access_log=False)
+        config = uvicorn.Config(app, host=_bind() or self.host, port=PORT, log_level="warning", lifespan="off", access_log=False)
         self._server = uvicorn.Server(config)
         self._server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
         self._task = asyncio.get_running_loop().create_task(self._server.serve())
